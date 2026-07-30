@@ -94,6 +94,42 @@ def rerank(query: str, results: list[dict], top_k: int = 5) -> list[dict]:
     reranked = sorted(results, key=lambda x: x["rerank_score"], reverse=True)
     return reranked[:top_k]
 
+
+def expand_query(query: str) -> list[str]:
+    """
+    Ask Gemini to rephrase the query using vocabulary
+    the Apostolic Fathers texts actually use.
+    Returns original query + 3 expansions.
+    """
+    prompt = f"""You are a scholar of early Christian literature and the Apostolic Fathers.
+
+A user asked: "{query}"
+
+Generate 3 alternative search queries that:
+1. Use vocabulary and terminology found in 1st-2nd century Christian texts
+2. Include Greek-derived terms (bishop, presbyter, deacon, epistle etc.)
+3. Cover related concepts the Apostolic Fathers would discuss
+
+Return ONLY a JSON array of 3 strings, nothing else. No explanation. No markdown.
+Example: ["query one here", "query two here", "query three here"]"""
+
+    try:
+        response = client.models.generate_content(
+            model="gemini-1.5-flash",
+            contents=prompt,
+        )
+        raw = response.text.strip()
+        # Clean any accidental markdown backticks
+        raw = raw.replace("```json", "").replace("```", "").strip()
+        expansions = json.loads(raw)
+        if isinstance(expansions, list):
+            return [query] + expansions[:3]
+    except Exception as e:
+        print(f"  ⚠️ Query expansion failed: {e}")
+
+    # Fallback: just return original query
+    return [query]
+
 # ── Hybrid retrieval ───────────────────────────────────────────────────────────
 def retrieve(query: str, top_k: int = 20, alpha: float = 0.6) -> list[dict]:
     """alpha = weight for dense score (1-alpha = BM25 weight)"""
@@ -137,8 +173,21 @@ Guidelines:
 - Do not speculate beyond what the texts say"""
 
 def answer(query: str, top_k: int = 5) -> dict:
-    candidates= retrieve(query, top_k=20)
-    results = rerank(query, candidates, top_k=top_k)
+    # Step 1: expand query into 4 variants
+    queries = expand_query(query)
+    print(f"  🔍 Query expansions: {queries}")
+
+    # Step 2: retrieve candidates for each query, merge and deduplicate
+    seen_ids = set()
+    all_candidates = []
+    for q in queries:
+        results = retrieve(q, top_k=20)
+        for r in results:
+            if r["id"] not in seen_ids:
+                seen_ids.add(r["id"])
+                all_candidates.append(r)
+
+    print(f"  📚 Total unique candidates: {len(all_candidates)}")
     
     context = "\n\n---\n\n".join(
         f"[{r['source']}]\n{r['text']}" for r in results
