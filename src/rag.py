@@ -14,6 +14,8 @@ load_dotenv(Path.home() / "Documents" / "llm" / ".env")  # ← add this
 
 import numpy as np
 from sentence_transformers import SentenceTransformer
+from sentence_transformers import CrossEncoder
+
 from google import genai
 import math
 import re
@@ -35,6 +37,7 @@ print("Loading chunks and vectors...")
 chunks  = json.loads(CHUNKS_FILE.read_text())
 vectors = np.load(VECTORS_FILE)                     # shape (N, 384)
 model   = SentenceTransformer("all-MiniLM-L6-v2")
+reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
 client  = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 print(f"  ✅ {len(chunks)} chunks loaded")
 
@@ -65,8 +68,34 @@ def bm25_scores(query: str) -> np.ndarray:
             scores[i] += idf * (tf * (K1 + 1)) / (tf + K1 * (1 - B + B * dl / avgdl))
     return scores
 
+def rerank(query: str, results: list[dict], top_k: int = 5) -> list[dict]:
+    """
+    Re-rank retrieved chunks by reading query + chunk together.
+    
+    Instead of scoring them separately, the cross-encoder reads
+    the query and each chunk as a PAIR and scores their relevance.
+    
+    We retrieve 20 candidates first, then re-rank to top_k.
+    """
+    if not results:
+        return results
+
+    # Build pairs: [query, chunk_text] for each result
+    pairs = [[query, r["text"]] for r in results]
+
+    # Cross-encoder scores each pair together
+    scores = reranker.predict(pairs)
+
+    # Attach rerank score to each result
+    for i, result in enumerate(results):
+        result["rerank_score"] = float(scores[i])
+
+    # Sort by rerank score descending, return top_k
+    reranked = sorted(results, key=lambda x: x["rerank_score"], reverse=True)
+    return reranked[:top_k]
+
 # ── Hybrid retrieval ───────────────────────────────────────────────────────────
-def retrieve(query: str, top_k: int = 5, alpha: float = 0.6) -> list[dict]:
+def retrieve(query: str, top_k: int = 20, alpha: float = 0.6) -> list[dict]:
     """alpha = weight for dense score (1-alpha = BM25 weight)"""
     q_vec   = model.encode([query])[0]
     
@@ -108,7 +137,8 @@ Guidelines:
 - Do not speculate beyond what the texts say"""
 
 def answer(query: str, top_k: int = 5) -> dict:
-    results = retrieve(query, top_k=top_k)
+    candidates= retrieve(query, top_k=20)
+    results = rerank(query, candidates, top_k=top_k)
     
     context = "\n\n---\n\n".join(
         f"[{r['source']}]\n{r['text']}" for r in results
@@ -124,7 +154,7 @@ QUESTION: {query}
 ANSWER:"""
 
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-1.5-flash",
         contents=prompt,
         config={"system_instruction": SYSTEM_PROMPT}
     )

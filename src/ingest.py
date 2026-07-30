@@ -181,6 +181,9 @@ def ingest():
             if len(text) < 30:
                 skipped_short += 1
                 continue
+            if "placeholder" in text.lower():
+                print(f"    ⏭️  skipping placeholder: {md_file.relative_to(WRITINGS_PATH)}")
+                continue
 
             if writing_name == "shepherd-of-hermas":
                 chapter_label = hermas_label(md_file, writing_dir)
