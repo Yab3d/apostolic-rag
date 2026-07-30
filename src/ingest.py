@@ -3,6 +3,9 @@ import re
 from pathlib import Path
 import numpy as np
 from sentence_transformers import SentenceTransformer
+from dotenv import load_dotenv
+
+load_dotenv(Path.home() / "Documents" / "llm" / ".env")
 
 WRITINGS_PATH = Path.home() / "Documents" / "ancient-glow-pages" / "public" / "content" / "writings"
 STORE_PATH    = Path.home() / "Documents" / "llm" / "store"
@@ -10,12 +13,83 @@ STORE_PATH.mkdir(exist_ok=True)
 CHUNKS_FILE  = STORE_PATH / "chunks.json"
 VECTORS_FILE = STORE_PATH / "vectors.npy"
 
+# ── Chunking config ────────────────────────────────────────────────────────────
+MAX_TOKENS   = 200   # max tokens per chunk (well under 256 limit)
+OVERLAP_TOKENS = 50  # how many tokens to repeat between chunks
+CHARS_PER_TOKEN = 4  # rough estimate
+
+MAX_CHARS     = MAX_TOKENS * CHARS_PER_TOKEN      # 800 chars
+OVERLAP_CHARS = OVERLAP_TOKENS * CHARS_PER_TOKEN  # 200 chars
+
 def clean(text: str) -> str:
     text = re.sub(r'#{1,6}\s*', '', text)
     text = re.sub(r'\*{1,2}(.*?)\*{1,2}', r'\1', text)
     text = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', text)
     text = re.sub(r'\s+', ' ', text)
     return text.strip()
+
+def split_into_chunks(text: str) -> list[str]:
+    """
+    Split text into overlapping chunks under MAX_CHARS.
+    
+    Strategy:
+    1. First split by sentence boundaries (. ! ?)
+    2. Group sentences until we hit MAX_CHARS
+    3. Start next chunk OVERLAP_CHARS back so context is preserved
+    """
+    # If short enough, return as-is
+    if len(text) <= MAX_CHARS:
+        return [text]
+
+    # Split into sentences
+    sentences = re.split(r'(?<=[.!?])\s+', text)
+    sentences = [s.strip() for s in sentences if s.strip()]
+
+    chunks = []
+    current_chunk = []
+    current_len = 0
+
+    for sentence in sentences:
+        sentence_len = len(sentence)
+
+        # If a single sentence is already too long, split by words
+        if sentence_len > MAX_CHARS:
+            words = sentence.split()
+            for word in words:
+                if current_len + len(word) + 1 > MAX_CHARS:
+                    if current_chunk:
+                        chunks.append(" ".join(current_chunk))
+                    # Start next chunk with overlap
+                    overlap_text = " ".join(current_chunk)
+                    overlap_words = overlap_text[-OVERLAP_CHARS:].split()
+                    current_chunk = overlap_words + [word]
+                    current_len = sum(len(w) + 1 for w in current_chunk)
+                else:
+                    current_chunk.append(word)
+                    current_len += len(word) + 1
+            continue
+
+        # Normal sentence: add to current chunk
+        if current_len + sentence_len + 1 > MAX_CHARS:
+            if current_chunk:
+                chunks.append(" ".join(current_chunk))
+
+            # Build overlap: take last OVERLAP_CHARS worth of text
+            full_text = " ".join(current_chunk)
+            overlap_start = max(0, len(full_text) - OVERLAP_CHARS)
+            overlap_text = full_text[overlap_start:]
+            # Start new chunk with overlap + current sentence
+            current_chunk = overlap_text.split() + [sentence]
+            current_len = sum(len(w) + 1 for w in current_chunk)
+        else:
+            current_chunk.append(sentence)
+            current_len += sentence_len + 1
+
+    # Don't forget the last chunk
+    if current_chunk:
+        chunks.append(" ".join(current_chunk))
+
+    return chunks
 
 def writing_display_name(folder_name: str) -> str:
     mapping = {
@@ -56,40 +130,31 @@ def chapter_display(filename: str, writing_name: str = "") -> str:
     return stem.replace("-", " ").title()
 
 def hermas_label(md_file: Path, writing_dir: Path) -> str:
-    """Build citation label from nested Hermas path."""
     parts = md_file.relative_to(writing_dir).parts
-    # top-level: introduction.md
     if len(parts) == 1:
         return "Introduction"
-    # section only: visions/vision-1/introduction.md or chapter-01.md
     if len(parts) == 3:
-        book  = parts[0]   # "visions" | "commandments" | "similitudes"
-        sub   = parts[1]   # "vision-1" | "commandment-4" | "similitudes-2-4"
-        fname = parts[2]   # "chapter-01.md" | "introduction.md"
-
-        # Book label
+        book  = parts[0]
+        sub   = parts[1]
+        fname = parts[2]
         book_map = {"visions": "Vision", "commandments": "Commandment", "similitudes": "Similitude"}
         book_label = book_map.get(book, book.title())
-
-        # Sub-section label e.g. "vision-1" → "1", "commandments-1-3" → "1–3"
         num_match = re.search(r'(\d+(?:-\d+)*)', sub)
         if num_match:
             nums = num_match.group(1).replace("-", "–")
             sub_label = f"{book_label}s {nums}" if "–" in nums else f"{book_label} {nums}"
         else:
             sub_label = sub.replace("-", " ").title()
-
-        # File label
         file_label = chapter_display(fname)
         if file_label == "Introduction":
             return f"{sub_label} — Introduction"
         return f"{sub_label}, {file_label}"
-
     return md_file.stem.replace("-", " ").title()
 
 def ingest():
     print("🔍 Scanning writings folder...")
     chunks = []
+    skipped_short = 0
 
     writing_dirs = sorted([d for d in WRITINGS_PATH.iterdir() if d.is_dir()])
     print(f"   Found {len(writing_dirs)} writing folders\n")
@@ -98,7 +163,6 @@ def ingest():
         writing_name = writing_dir.name
         display_name = writing_display_name(writing_name)
 
-        # Hermas: nested folders → use rglob
         if writing_name == "shepherd-of-hermas":
             md_files = sorted(writing_dir.rglob("*.md"))
         else:
@@ -108,14 +172,14 @@ def ingest():
             print(f"  ⚠️  {writing_name} — no .md files, skipping")
             continue
 
-        print(f"  📖 {display_name} ({len(md_files)} files)")
-
+        file_chunk_count = 0
         for md_file in md_files:
             raw = md_file.read_text(encoding="utf-8").strip()
             if not raw:
                 continue
             text = clean(raw)
             if len(text) < 30:
+                skipped_short += 1
                 continue
 
             if writing_name == "shepherd-of-hermas":
@@ -123,18 +187,38 @@ def ingest():
             else:
                 chapter_label = chapter_display(md_file.name, writing_name)
 
-            chunks.append({
-                "id":            len(chunks),
-                "writing":       writing_name,
-                "writing_name":  display_name,
-                "chapter":       md_file.stem,
-                "chapter_label": chapter_label,
-                "filename":      md_file.name,
-                "text":          text,
-                "source":        f"{display_name} — {chapter_label}",
-            })
+            source = f"{display_name} — {chapter_label}"
 
+            # Split into overlapping chunks
+            text_chunks = split_into_chunks(text)
+
+            for i, chunk_text in enumerate(text_chunks):
+                chunks.append({
+                    "id":            len(chunks),
+                    "writing":       writing_name,
+                    "writing_name":  display_name,
+                    "chapter":       md_file.stem,
+                    "chapter_label": chapter_label,
+                    "filename":      md_file.name,
+                    "chunk_index":   i,          # which sub-chunk within the file
+                    "total_chunks":  len(text_chunks),
+                    "text":          chunk_text,
+                    "source":        source,
+                })
+                file_chunk_count += 1
+
+        print(f"  📖 {display_name} → {file_chunk_count} chunks from {len(md_files)} files")
+
+    print(f"\n  (skipped {skipped_short} files with < 30 chars)")
     print(f"\n✅ Total chunks: {len(chunks)}")
+
+    # Verify no chunk exceeds limit
+    over_limit = [c for c in chunks if len(c['text']) // 4 > 256]
+    print(f"⚠️  Chunks still over 256 tokens: {len(over_limit)}")
+    if over_limit:
+        for c in over_limit[:3]:
+            print(f"   {len(c['text'])//4} tokens | {c['source']}")
+
     print("\n🔢 Loading embedding model...")
     model = SentenceTransformer("all-MiniLM-L6-v2")
     texts = [c["text"] for c in chunks]
