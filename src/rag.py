@@ -1,5 +1,5 @@
 """
-rag.py — hybrid retrieval (dense cosine + BM25) + query expansion + author boosting + cache
+rag.py — hybrid retrieval (dense + BM25) + cross-encoder reranking + Gemini answer
 """
 
 import json
@@ -14,10 +14,10 @@ from dotenv import load_dotenv
 from sentence_transformers import SentenceTransformer, CrossEncoder
 from google import genai
 
-load_dotenv(Path.home() / "Documents" / "llm" / ".env")
+load_dotenv(Path.home() / "Documents" / "apostolic-rag" / ".env")
 
 # ── Paths ──────────────────────────────────────────────────────────────────────
-STORE_PATH   = Path.home() / "Documents" / "llm" / "store"
+STORE_PATH   = Path.home() / "Documents" / "apostolic-rag" / "store"
 CHUNKS_FILE  = STORE_PATH / "chunks.json"
 VECTORS_FILE = STORE_PATH / "vectors.npy"
 
@@ -26,6 +26,7 @@ print("Loading chunks and vectors...")
 chunks  = json.loads(CHUNKS_FILE.read_text())
 vectors = np.load(VECTORS_FILE)
 model   = SentenceTransformer("all-MiniLM-L6-v2")
+reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
 client  = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 print(f"  ✅ {len(chunks)} chunks loaded")
 
@@ -75,6 +76,7 @@ def bm25_scores(query: str) -> np.ndarray:
 
 # ── Hybrid retrieval ───────────────────────────────────────────────────────────
 def retrieve(query: str, top_k: int = 20, alpha: float = 0.6) -> list[dict]:
+    """Fetch top_k candidates via hybrid dense+BM25 scoring."""
     q_vec  = model.encode([query])[0]
     norms  = np.linalg.norm(vectors, axis=1) * np.linalg.norm(q_vec)
     dense  = np.dot(vectors, q_vec) / np.where(norms == 0, 1e-9, norms)
@@ -97,13 +99,24 @@ def retrieve(query: str, top_k: int = 20, alpha: float = 0.6) -> list[dict]:
         })
     return results
 
+# ── Cross-encoder reranking ────────────────────────────────────────────────────
+def rerank(query: str, candidates: list[dict], top_k: int = 5) -> list[dict]:
+    """
+    Re-score every candidate by reading the (query, passage) pair together.
+    Cross-encoders are slower but much more accurate than cosine similarity.
+    """
+    pairs  = [(query, c["text"]) for c in candidates]
+    scores = reranker.predict(pairs)          # shape (len(candidates),)
+
+    for c, s in zip(candidates, scores):
+        c["rerank_score"] = float(s)
+
+    reranked = sorted(candidates, key=lambda x: x["rerank_score"], reverse=True)
+    return reranked[:top_k]
+
 # ── Author boosting ────────────────────────────────────────────────────────────
 def apply_author_boost(query: str, candidates: list[dict]) -> list[dict]:
-    """
-    If the query mentions a specific author (e.g. 'Ignatius'),
-    boost chunks from that author's writings by 40%.
-    This ensures Ignatius questions return Ignatius letters first.
-    """
+    """Boost chunks from a named author when the query explicitly mentions them."""
     query_lower = query.lower()
     boosted = []
     for c in candidates:
@@ -117,11 +130,7 @@ def apply_author_boost(query: str, candidates: list[dict]) -> list[dict]:
 
 # ── Query expansion ────────────────────────────────────────────────────────────
 def expand_query(query: str) -> list[str]:
-    """
-    Ask Gemini to rephrase the query using vocabulary
-    the Apostolic Fathers texts actually use.
-    Returns original query + 3 expansions.
-    """
+    """Ask Gemini to rephrase using vocabulary the texts actually use."""
     prompt = f"""You are a scholar of early Christian literature and the Apostolic Fathers.
 
 A user asked: "{query}"
@@ -139,8 +148,7 @@ Example: ["query one here", "query two here", "query three here"]"""
             model="gemini-3.6-flash",
             contents=prompt,
         )
-        raw = response.text.strip()
-        raw = raw.replace("```json", "").replace("```", "").strip()
+        raw = response.text.strip().replace("```json", "").replace("```", "").strip()
         expansions = json.loads(raw)
         if isinstance(expansions, list):
             return [query] + expansions[:3]
@@ -156,75 +164,80 @@ def cache_lookup(query_vec: np.ndarray) -> dict | None:
     norms        = np.linalg.norm(cached, axis=1) * np.linalg.norm(query_vec)
     similarities = np.dot(cached, query_vec) / np.where(norms == 0, 1e-9, norms)
     best_idx     = int(np.argmax(similarities))
-    best_score   = float(similarities[best_idx])
-    if best_score >= CACHE_THRESHOLD:
-        print(f"  ⚡ Cache hit! similarity={best_score:.3f}")
+    if float(similarities[best_idx]) >= CACHE_THRESHOLD:
+        print(f"  ⚡ Cache hit! similarity={similarities[best_idx]:.3f}")
         return cache_answers[best_idx]
     return None
 
 def cache_store(query_vec: np.ndarray, result: dict):
     cache_vectors.append(query_vec)
     cache_answers.append(result)
-    print(f"  💾 Cached. Total cached queries: {len(cache_vectors)}")
 
 # ── System prompt ──────────────────────────────────────────────────────────────
-SYSTEM_PROMPT = """You are a knowledgeable scholar of early Christian literature,
-specializing in the Apostolic Fathers. Your role is to answer questions using
-the provided source passages from the Apostolic Fathers accurately and clearly.
+SYSTEM_PROMPT = """You are a knowledgeable scholar of early Christian literature, \
+specializing in the Apostolic Fathers. Answer questions using ONLY the provided \
+source passages — do not add information from outside them.
 
-Guidelines:
-- Ground every claim in the provided passages
-- Cite sources by name (e.g. "In Ignatius to the Ephesians, Chapter 5...")
-- Be scholarly but accessible
-- If the passages don't contain enough to answer, say so honestly
-- Do not speculate beyond what the texts say"""
+Rules you must follow:
+1. Every factual claim must have an inline citation in the form [Writing Name, Chapter N].
+2. If a sentence has no supporting passage, do not write it.
+3. If the passages do not contain enough to answer, say so clearly and honestly.
+4. Be scholarly but accessible — avoid jargon without explanation.
+5. Do not speculate or infer beyond what the texts explicitly say.
+
+Citation format example: "Ignatius urged the Ephesians to submit to their bishop \
+[Ignatius to the Ephesians, Chapter 4]."
+"""
 
 # ── Full pipeline ──────────────────────────────────────────────────────────────
-def run_pipeline(query: str, top_k: int = 5) -> tuple[list[dict], np.ndarray]:
+def run_pipeline(query: str, top_k: int = 5) -> list[dict]:
     """
-    Shared pipeline used by both /ask and /ask-stream.
-    Returns (reranked_results, query_vec).
+    1. Expand query into 4 variants
+    2. Retrieve top-20 candidates per variant, deduplicate
+    3. Apply author boost
+    4. Cross-encoder rerank → return top_k
     """
     # Step 1: query expansion
     queries = expand_query(query)
     print(f"  🔍 Expansions: {queries}")
 
-    # Step 2: retrieve + deduplicate across all expanded queries
+    # Step 2: retrieve + deduplicate
     seen_ids       = set()
     all_candidates = []
     for q in queries:
-        results = retrieve(q, top_k=20)
-        for r in results:
+        for r in retrieve(q, top_k=20):
             if r["id"] not in seen_ids:
                 seen_ids.add(r["id"])
                 all_candidates.append(r)
 
-    print(f"  📚 Unique candidates: {len(all_candidates)}")
+    print(f"  📚 Unique candidates after expansion: {len(all_candidates)}")
 
-    # Step 3: author boosting
+    # Step 3: author boost
     boosted = apply_author_boost(query, all_candidates)
 
-    # Step 4: sort by score, take top_k
-    final = sorted(boosted, key=lambda x: x["score"], reverse=True)[:top_k]
-
+    # Step 4: cross-encoder rerank
+    final = rerank(query, boosted, top_k=top_k)
+    print(f"  ✅ Final top-{top_k} after reranking")
     return final
 
 # ── Answer (non-streaming) ─────────────────────────────────────────────────────
 def answer(query: str, top_k: int = 5) -> dict:
-    # Check cache
     query_vec = model.encode([query])[0]
-    cached    = cache_lookup(query_vec)
+
+    # Cache check
+    cached = cache_lookup(query_vec)
     if cached:
         return {**cached, "cached": True}
 
-    # Run pipeline
-    reranked = run_pipeline(query, top_k=top_k)
+    # Pipeline
+    sources = run_pipeline(query, top_k=top_k)
 
     context = "\n\n---\n\n".join(
-        f"[{r['source']}]\n{r['text']}" for r in reranked
+        f"[{r['source']}]\n{r['text']}" for r in sources
     )
 
-    prompt = f"""Using these passages from the Apostolic Fathers, answer the question.
+    prompt = f"""Using ONLY these passages from the Apostolic Fathers, answer the question.
+Cite every claim inline as [Writing Name, Chapter N].
 
 PASSAGES:
 {context}
@@ -236,13 +249,13 @@ ANSWER:"""
     response = client.models.generate_content(
         model="gemini-3.6-flash",
         contents=prompt,
-        config={"system_instruction": SYSTEM_PROMPT}
+        config={"system_instruction": SYSTEM_PROMPT},
     )
 
     result = {
         "query":   query,
         "answer":  response.text,
-        "sources": reranked,
+        "sources": sources,
         "cached":  False,
     }
     cache_store(query_vec, result)

@@ -8,7 +8,7 @@ from dotenv import load_dotenv
 load_dotenv(Path.home() / "Documents" / "llm" / ".env")
 
 WRITINGS_PATH = Path.home() / "Documents" / "ancient-glow-pages" / "public" / "content" / "writings"
-STORE_PATH    = Path.home() / "Documents" / "llm" / "store"
+STORE_PATH    = Path.home() / "Documents" / "apostolic-rag" / "store"
 STORE_PATH.mkdir(exist_ok=True)
 CHUNKS_FILE  = STORE_PATH / "chunks.json"
 VECTORS_FILE = STORE_PATH / "vectors.npy"

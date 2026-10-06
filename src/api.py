@@ -12,9 +12,7 @@ import json
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from rag import (answer, retrieve, run_pipeline,
-                 cache_lookup, cache_store, model,
-                 client, SYSTEM_PROMPT)
+from rag import answer, retrieve, run_pipeline, cache_lookup, cache_store, model, client, SYSTEM_PROMPT
 
 app = FastAPI(title="Apostolic Fathers RAG API")
 
@@ -26,7 +24,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ── Models ─────────────────────────────────────────────────────────────────────
+# ── Request models ─────────────────────────────────────────────────────────────
 class QueryRequest(BaseModel):
     query: str
     top_k: Optional[int] = 5
@@ -35,6 +33,12 @@ class SearchRequest(BaseModel):
     query: str
     top_k: Optional[int] = 5
     writing: Optional[str] = None
+
+class FeedbackRequest(BaseModel):
+    query: str
+    answer: str
+    rating: int          # 1 = thumbs up, -1 = thumbs down
+    comment: Optional[str] = None
 
 # ── Routes ─────────────────────────────────────────────────────────────────────
 @app.get("/")
@@ -58,14 +62,15 @@ def list_writings():
 
 @app.post("/ask")
 def ask(req: QueryRequest):
+    """Main Q&A endpoint — returns answer + source citations."""
     if not req.query.strip():
         raise HTTPException(status_code=400, detail="Query cannot be empty")
     try:
         result = answer(req.query, top_k=req.top_k)
         return {
-            "query":  result["query"],
-            "answer": result["answer"],
-            "cached": result.get("cached", False),
+            "query":   result["query"],
+            "answer":  result["answer"],
+            "cached":  result.get("cached", False),
             "sources": [
                 {
                     "writing":       s["writing"],
@@ -73,8 +78,8 @@ def ask(req: QueryRequest):
                     "chapter":       s["chapter"],
                     "chapter_label": s["chapter_label"],
                     "source":        s["source"],
-                    "score":         round(s["score"], 4),
-                    "excerpt":       (s.get("text") or s.get("excerpt", ""))[:300],
+                    "score":         round(s.get("rerank_score", s["score"]), 4),
+                    "excerpt":       s["text"][:300] + "..." if len(s["text"]) > 300 else s["text"],
                 }
                 for s in result["sources"]
             ]
@@ -83,48 +88,58 @@ def ask(req: QueryRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/ask-stream")
-def ask_stream(req: QueryRequest):
+async def ask_stream(req: QueryRequest):
+    """Streaming Q&A — server-sent events."""
     if not req.query.strip():
         raise HTTPException(status_code=400, detail="Query cannot be empty")
 
-    def generate():
-        # ── Step 1: cache check ────────────────────────────────────────────
-        query_vec = model.encode([req.query])[0]
-        cached    = cache_lookup(query_vec)
+    async def event_generator():
+        try:
+            query_vec = model.encode([req.query])[0]
 
-        if cached:
-            yield f"data: {json.dumps({'type': 'sources', 'sources': cached['sources'], 'cached': True})}\n\n"
-            for word in cached["answer"].split(" "):
-                yield f"data: {json.dumps({'type': 'token', 'text': word + ' '})}\n\n"
-            yield "data: [DONE]\n\n"
-            return
+            # Cache check
+            cached = cache_lookup(query_vec)
+            if cached:
+                sources_payload = json.dumps([
+                    {
+                        "writing":       s["writing"],
+                        "writing_name":  s["writing_name"],
+                        "chapter":       s["chapter"],
+                        "chapter_label": s["chapter_label"],
+                        "source":        s["source"],
+                        "score":         round(s.get("rerank_score", s["score"]), 4),
+                        "excerpt":       s["text"][:300] + "..." if len(s["text"]) > 300 else s["text"],
+                    }
+                    for s in cached["sources"]
+                ])
+                yield f"data: {json.dumps({'type': 'sources', 'sources': json.loads(sources_payload)})}\n\n"
+                for char in cached["answer"]:
+                    yield f"data: {json.dumps({'type': 'token', 'token': char})}\n\n"
+                yield f"data: {json.dumps({'type': 'done', 'cached': True})}\n\n"
+                return
 
-        # ── Step 2: run full pipeline (expansion + boost + sort) ───────────
-        reranked = run_pipeline(req.query, top_k=req.top_k)
+            # Run pipeline
+            sources = run_pipeline(req.query, top_k=req.top_k)
 
-        # ── Step 3: serialize sources ──────────────────────────────────────
-        serialized_sources = [
-            {
-                "writing":       r["writing"],
-                "writing_name":  r["writing_name"],
-                "chapter":       r["chapter"],
-                "chapter_label": r["chapter_label"],
-                "source":        r["source"],
-                "score":         round(r["score"], 4),
-                "excerpt":       (r.get("text") or r.get("excerpt", ""))[:300],
-            }
-            for r in reranked
-        ]
+            sources_out = [
+                {
+                    "writing":       s["writing"],
+                    "writing_name":  s["writing_name"],
+                    "chapter":       s["chapter"],
+                    "chapter_label": s["chapter_label"],
+                    "source":        s["source"],
+                    "score":         round(s.get("rerank_score", s["score"]), 4),
+                    "excerpt":       s["text"][:300] + "..." if len(s["text"]) > 300 else s["text"],
+                }
+                for s in sources
+            ]
+            yield f"data: {json.dumps({'type': 'sources', 'sources': sources_out})}\n\n"
 
-        # Send sources immediately so cards appear while answer streams
-        yield f"data: {json.dumps({'type': 'sources', 'sources': serialized_sources, 'cached': False})}\n\n"
-
-        # ── Step 4: build context and stream Gemini answer ─────────────────
-        context = "\n\n---\n\n".join(
-            f"[{r['source']}]\n{r['text']}" for r in reranked
-        )
-
-        prompt = f"""Using these passages from the Apostolic Fathers, answer the question.
+            context = "\n\n---\n\n".join(
+                f"[{r['source']}]\n{r['text']}" for r in sources
+            )
+            prompt = f"""Using ONLY these passages from the Apostolic Fathers, answer the question.
+Cite every claim inline as [Writing Name, Chapter N].
 
 PASSAGES:
 {context}
@@ -133,34 +148,31 @@ QUESTION: {req.query}
 
 ANSWER:"""
 
-        full_answer = ""
-        try:
+            full_answer = ""
             for chunk in client.models.generate_content_stream(
                 model="gemini-3.6-flash",
                 contents=prompt,
-                config={"system_instruction": SYSTEM_PROMPT}
+                config={"system_instruction": SYSTEM_PROMPT},
             ):
-                if chunk.text:
-                    full_answer += chunk.text
-                    yield f"data: {json.dumps({'type': 'token', 'text': chunk.text})}\n\n"
+                token = chunk.text or ""
+                full_answer += token
+                yield f"data: {json.dumps({'type': 'token', 'token': token})}\n\n"
+
+            cache_store(query_vec, {
+                "query":   req.query,
+                "answer":  full_answer,
+                "sources": sources,
+            })
+            yield f"data: {json.dumps({'type': 'done', 'cached': False})}\n\n"
+
         except Exception as e:
             yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
-            yield "data: [DONE]\n\n"
-            return
 
-        # ── Step 5: store in cache ─────────────────────────────────────────
-        cache_store(query_vec, {
-            "query":   req.query,
-            "answer":  full_answer,
-            "sources": serialized_sources,
-        })
-
-        yield "data: [DONE]\n\n"
-
-    return StreamingResponse(generate(), media_type="text/event-stream")
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 @app.post("/search")
 def search(req: SearchRequest):
+    """Pure retrieval — no LLM, just returns matching chunks."""
     if not req.query.strip():
         raise HTTPException(status_code=400, detail="Query cannot be empty")
     try:
@@ -187,6 +199,7 @@ def search(req: SearchRequest):
 
 @app.get("/writing/{slug}")
 def get_writing(slug: str):
+    """Return all chunks for a specific writing."""
     from rag import chunks
     writing_chunks = [c for c in chunks if c["writing"] == slug]
     if not writing_chunks:
@@ -203,3 +216,26 @@ def get_writing(slug: str):
             for c in writing_chunks
         ]
     }
+
+@app.post("/feedback")
+def feedback(req: FeedbackRequest):
+    """
+    Store thumbs up/down feedback for a query+answer pair.
+    Appends to feedback.jsonl in the store folder for later review.
+    """
+    import os
+    from pathlib import Path
+    from datetime import datetime
+
+    feedback_file = Path.home() / "Documents" / "llm" / "store" / "feedback.jsonl"
+    record = {
+        "timestamp": datetime.utcnow().isoformat(),
+        "query":     req.query,
+        "answer":    req.answer,
+        "rating":    req.rating,
+        "comment":   req.comment,
+    }
+    with open(feedback_file, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    return {"status": "ok", "message": "Feedback recorded. Thank you."}
